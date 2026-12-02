@@ -40,6 +40,7 @@
     border-radius: 7px; padding: 7px 12px; cursor: pointer; font-size: 13px;
   }
   button:hover { border-color: var(--a); }
+  button:disabled { opacity: .4; cursor: not-allowed; }
   button.danger { border-color: var(--danger); color: var(--danger); }
   button.warn { border-color: var(--warn); color: var(--warn); }
   button.primary { border-color: var(--a); color: var(--a); }
@@ -89,12 +90,21 @@
   .subhead { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; }
   .subhead h3 { margin: 0; font-size: 15px; }
   .small { font-size: 12px; color: var(--muted); }
+  .pager { display: flex; align-items: center; gap: 8px; margin-top: 8px; }
+  .pager button { padding: 4px 10px; font-size: 12px; }
+  .pager .pinfo { font-variant-numeric: tabular-nums; }
+  .stale {
+    display: none; margin-top: 8px; padding: 7px 10px; border-radius: 7px;
+    background: rgba(251,191,36,.12); border: 1px solid var(--warn);
+    color: var(--warn); font-size: 12.5px;
+  }
+  .storeinfo { margin-top: 6px; }
 </style>
 </head>
 <body>
 <header>
   <h1>MPTCP 双专线发送端演练</h1>
-  <span class="hint">两级确认：子流 TCP ACK 释放本路窗口 · 连接 DATA_ACK + 各在线路 TCP 确认齐备才回收正文缓存（32 KiB）</span>
+  <span class="hint">两级确认：子流 TCP ACK 释放本路窗口 · 连接 DATA_ACK + 各在线路 TCP 确认齐备才回收正文缓存（32 KiB）· 紧凑响应每页最多 50 段</span>
   <span style="flex:1"></span>
   <button class="warn" onclick="resetAll()">重置演练</button>
 </header>
@@ -170,19 +180,29 @@
 <div id="toast"></div>
 
 <script>
+// 每页上限与后端 PAGE_CAP 保持一致；所有状态/操作请求都走紧凑形态，
+// 任何请求都不会装载完整段表。
+const PAGE_SIZE = 50;
 let state = null;
-const api = async (url, opts) => {
+// 每路独立的分页视图：页码 + 游标（代次 incarnation + 单调纪元 epoch）。
+// 重连换代或重置后游标失效，服务端返回 409 时回第 1 页并提示。
+const views = {
+  A: {page: 1, incarnation: null, epoch: null, pageCount: 0, total: 0, stale: false},
+  B: {page: 1, incarnation: null, epoch: null, pageCount: 0, total: 0, stale: false},
+};
+
+async function callJson(url, opts) {
   const r = await fetch(url, opts || {});
   const data = await r.json();
   if (!r.ok) {
-    showToast((data.detail || r.statusText) + '');
-    throw new Error(data.detail || r.statusText);
+    const err = new Error((data.detail || r.statusText) + '');
+    err.status = r.status;
+    err.detail = data.detail || r.statusText;
+    throw err;
   }
-  state = data;
-  render();
   return data;
-};
-const post = (url, body) => api(url, {
+}
+const post = (url, body) => callJson(url, {
   method: 'POST',
   headers: {'Content-Type': 'application/json'},
   body: body === undefined ? null : JSON.stringify(body)
@@ -194,84 +214,235 @@ function showToast(msg) {
   clearTimeout(t._timer);
   t._timer = setTimeout(() => t.style.display = 'none', 4000);
 }
-function fmt(n) { return n.toLocaleString('en-US'); }
+function fmt(n) { return Number(n).toLocaleString('en-US'); }
 function ranges(arr) {
   if (!arr || !arr.length) return '[]';
   return arr.map(([s, e]) => `[${s},${e})`).join(' ');
 }
 
+// ---------------- 操作区 ----------------
 async function doWrite() {
   const size = parseInt(document.getElementById('writeSize').value, 10);
-  await post('/api/write', {size});
+  await act(() => post('/api/write?compact=1', {size}));
 }
 async function doWriteN(n) {
   const size = parseInt(document.getElementById('writeSize').value, 10);
   for (let i = 0; i < n; i++) {
-    try { await post('/api/write', {size}); } catch (e) { break; }
+    try { await act(() => post('/api/write?compact=1', {size})); }
+    catch (e) { break; }
   }
 }
-const disconnect = (n) => post(`/api/subflow/${n}/disconnect`);
-const reconnect = (n) => post(`/api/subflow/${n}/reconnect`, {});
+const disconnect = (n) => act(() => post(`/api/subflow/${n}/disconnect?compact=1`));
+const reconnect = (n) => act(() => post(`/api/subflow/${n}/reconnect?compact=1`, {}));
 async function tcpAck(n) {
   const v = parseInt(document.getElementById('ack' + n).value, 10);
   if (Number.isNaN(v)) return showToast('请输入 TCP ack_no');
-  await post(`/api/subflow/${n}/tcp-ack`, {ack_no: v});
+  await act(() => post(`/api/subflow/${n}/tcp-ack?compact=1`, {ack_no: v}));
 }
 async function ackAll(n) {
   const v = state.subflows[n].send_nxt;
   document.getElementById('ack' + n).value = v;
-  await post(`/api/subflow/${n}/tcp-ack`, {ack_no: v});
+  await act(() => post(`/api/subflow/${n}/tcp-ack?compact=1`, {ack_no: v}));
 }
 async function dataAck() {
   const v = parseInt(document.getElementById('dataAck').value, 10);
   if (Number.isNaN(v)) return showToast('请输入 DATA_ACK 序号');
-  await post('/api/data-ack', {ack_dsn: v});
+  await act(() => post('/api/data-ack?compact=1', {ack_dsn: v}));
 }
-const dataAckTo = (v) => post('/api/data-ack', {ack_dsn: v});
-const dataAckAll = () => post('/api/data-ack', {ack_dsn: state.connection.write_nxt});
-const resetAll = () => post('/api/reset');
+const dataAckTo = (v) => act(() => post('/api/data-ack?compact=1', {ack_dsn: v}));
+const dataAckAll = () => act(() =>
+  post('/api/data-ack?compact=1', {ack_dsn: state.connection.write_nxt}));
+const resetAll = () => act(() => post('/api/reset?compact=1'));
 
-function flowPanel(name, f) {
+// 统一动作入口：先用紧凑响应刷新统计/事件，再按各自页码刷新两路段表
+async function act(req) {
+  try {
+    state = await req();
+    renderStats();
+    await refreshFlows();
+  } catch (e) {
+    showToast(e.detail || e.message);
+  }
+}
+
+// ---------------- 子流面板（骨架只建一次） ----------------
+function buildFlowPanel(name) {
   const color = name === 'A' ? 'var(--a)' : 'var(--b)';
-  const winPct = Math.round(100 * f.window_in_use / f.window_limit);
-  const segs = f.segments.slice().reverse().map(s => `
-    <tr>
+  return `
+  <div class="panel flow${name}" id="panel-${name}">
+    <div class="subhead">
+      <h3 style="color:${color}">子流 ${name}</h3>
+      <span class="tag on" id="${name}-online">在线</span>
+      <span class="small" id="${name}-inc">第 - 代</span>
+    </div>
+    <div class="kv">
+      <div class="cell"><div class="k">累计 TCP ACK 字节</div><div class="v mono" id="${name}-bytesAcked">-</div></div>
+      <div class="cell"><div class="k">累计发送字节</div><div class="v mono" id="${name}-bytesSent">-</div></div>
+      <div class="cell"><div class="k">代发补发字节</div><div class="v mono" id="${name}-retransSent">-</div></div>
+      <div class="cell"><div class="k">snd_una</div><div class="v mono" id="${name}-sndUna">-</div></div>
+      <div class="cell"><div class="k">send_nxt</div><div class="v mono" id="${name}-sendNxt">-</div></div>
+      <div class="cell"><div class="k">TCP ACK 次数</div><div class="v mono" id="${name}-ackEvents">-</div></div>
+    </div>
+    <div style="margin-top:10px">
+      <div class="small" id="${name}-winText">发送窗口：-</div>
+      <div class="bar"><i id="${name}-winBar" style="width:0%;background:${color}"></i></div>
+    </div>
+    <div class="small" style="margin-top:8px">
+      本路在途（未 TCP 确认）DSN 区间：<span class="ranges" id="${name}-unacked">[]</span>
+    </div>
+    <div class="small storeinfo" id="${name}-storeInfo"></div>
+    <div class="stale" id="${name}-stale"></div>
+    <table style="margin-top:8px">
+      <thead><tr><th>#</th><th>类型</th><th>DSN 区间（数据序号）</th><th>TCP 序号区间</th><th>代次</th><th>状态</th></tr></thead>
+      <tbody id="${name}-tbody"><tr><td colspan="6" class="small">暂无发送记录</td></tr></tbody>
+    </table>
+    <div class="pager">
+      <button id="${name}-prev" onclick="gotoPage('${name}', views.${name}.page - 1)">上一页</button>
+      <span class="small pinfo" id="${name}-pageInfo">-</span>
+      <button id="${name}-next" onclick="gotoPage('${name}', views.${name}.page + 1)">下一页</button>
+      <span class="small">按发送次序翻查本代全部记录（含本地归档），每页 ${PAGE_SIZE} 段</span>
+    </div>
+  </div>`;
+}
+
+function rowHtml(s) {
+  return `
+      <td class="mono">${s.seq}</td>
       <td><span class="tag ${s.kind}">${s.kind === 'retrans' ? '补发' + (s.origin ? '（原'+s.origin+'路）' : '') : '原始'}</span></td>
       <td class="mono">[${s.dsn_range[0]}, ${s.dsn_range[1]})</td>
       <td class="mono">[${s.tcp_range[0]}, ${s.tcp_range[1]})</td>
       <td>${s.incarnation}</td>
-      <td><span class="tag ${s.acked ? 'acked' : 'unacked'}">${s.acked ? 'TCP 已确认' : '在途'}</span></td>
-    </tr>`).join('');
-  return `
-  <div class="panel flow${name}">
-    <div class="subhead">
-      <h3 style="color:${color}">子流 ${name}</h3>
-      <span class="tag ${f.online ? 'on' : 'off'}">${f.online ? '在线' : '已断开'}</span>
-      <span class="small">第 ${f.incarnation} 代</span>
-    </div>
-    <div class="kv">
-      <div class="cell"><div class="k">累计 TCP ACK 字节</div><div class="v mono">${fmt(f.bytes_acked)}</div></div>
-      <div class="cell"><div class="k">累计发送字节</div><div class="v mono">${fmt(f.bytes_sent)}</div></div>
-      <div class="cell"><div class="k">代发补发字节</div><div class="v mono">${fmt(f.retrans_sent)}</div></div>
-      <div class="cell"><div class="k">snd_una</div><div class="v mono">${f.snd_una}</div></div>
-      <div class="cell"><div class="k">send_nxt</div><div class="v mono">${f.send_nxt}</div></div>
-      <div class="cell"><div class="k">TCP ACK 次数</div><div class="v mono">${f.ack_events}</div></div>
-    </div>
-    <div style="margin-top:10px">
-      <div class="small">发送窗口：${fmt(f.window_in_use)} / ${fmt(f.window_limit)} B（余量 ${fmt(f.window_available)} B）</div>
-      <div class="bar"><i style="width:${winPct}%;background:${color}"></i></div>
-    </div>
-    <div class="small" style="margin-top:8px">
-      本路在途（未 TCP 确认）DSN 区间：<span class="ranges">${ranges(f.unacked_dsn_ranges)}</span>
-    </div>
-    <table style="margin-top:8px">
-      <thead><tr><th>类型</th><th>DSN 区间（数据序号）</th><th>TCP 序号区间</th><th>代次</th><th>状态</th></tr></thead>
-      <tbody>${segs || '<tr><td colspan="5" class="small">暂无发送记录</td></tr>'}</tbody>
-    </table>
-  </div>`;
+      <td><span class="tag ${s.acked ? 'acked' : 'unacked'}">${s.acked ? 'TCP 已确认' : '在途'}</span></td>`;
 }
 
-function render() {
+// 段表增量更新：以发送次序 seq 为键，已有行只改确认状态，不重建整表
+function renderFlowRows(name, data) {
+  const tbody = document.getElementById(name + '-tbody');
+  const existing = new Map();
+  tbody.querySelectorAll('tr[data-seq]').forEach(tr => existing.set(+tr.dataset.seq, tr));
+  const want = new Map(data.segments.map(s => [s.seq, s]));
+
+  // 删除本页不再包含的行
+  for (const [seq, tr] of existing) {
+    if (!want.has(seq)) tr.remove();
+  }
+  if (!data.segments.length) {
+    tbody.innerHTML = '<tr><td colspan="6" class="small">暂无发送记录</td></tr>';
+    return;
+  }
+  if (tbody.querySelector('tr:not([data-seq])')) tbody.innerHTML = '';
+
+  // 按 seq 顺序插入/原地更新
+  let anchor = tbody.firstChild;
+  for (const s of data.segments) {
+    let tr = existing.get(s.seq);
+    if (!tr) {
+      tr = document.createElement('tr');
+      tr.dataset.seq = s.seq;
+      tr.innerHTML = rowHtml(s);
+      // 找到第一个 seq 更大的现有行，插在它前面
+      let placed = false;
+      for (const cur of tbody.querySelectorAll('tr[data-seq]')) {
+        if (+cur.dataset.seq > s.seq) { tbody.insertBefore(tr, cur); placed = true; break; }
+      }
+      if (!placed) tbody.appendChild(tr);
+    } else {
+      const statusCell = tr.lastElementChild;
+      const tag = statusCell.firstElementChild;
+      const cls = s.acked ? 'acked' : 'unacked';
+      if (tag.className !== 'tag ' + cls) {
+        tag.className = 'tag ' + cls;
+        tag.textContent = s.acked ? 'TCP 已确认' : '在途';
+      }
+    }
+  }
+}
+
+function renderFlowMeta(name, f, pageData) {
+  const v = views[name];
+  const tag = document.getElementById(name + '-online');
+  tag.className = 'tag ' + (f.online ? 'on' : 'off');
+  tag.textContent = f.online ? '在线' : '已断开';
+  document.getElementById(name + '-inc').textContent = `第 ${f.incarnation} 代`;
+  document.getElementById(name + '-bytesAcked').textContent = fmt(f.bytes_acked);
+  document.getElementById(name + '-bytesSent').textContent = fmt(f.bytes_sent);
+  document.getElementById(name + '-retransSent').textContent = fmt(f.retrans_sent);
+  document.getElementById(name + '-sndUna').textContent = f.snd_una;
+  document.getElementById(name + '-sendNxt').textContent = f.send_nxt;
+  document.getElementById(name + '-ackEvents').textContent = f.ack_events;
+  const winPct = Math.round(100 * f.window_in_use / f.window_limit);
+  document.getElementById(name + '-winText').textContent =
+    `发送窗口：${fmt(f.window_in_use)} / ${fmt(f.window_limit)} B（余量 ${fmt(f.window_available)} B）`;
+  document.getElementById(name + '-winBar').style.width = winPct + '%';
+  document.getElementById(name + '-unacked').textContent =
+    ranges(f.unacked_dsn_ranges);
+
+  const info = pageData || f.segment_page;
+  if (info) {
+    v.page = info.page; v.pageCount = info.page_count; v.total = info.total;
+    const sum = f.segment_store || {};
+    const archived = Math.max(0, (sum.total_segments || 0) - (sum.resident_segments || 0));
+    document.getElementById(name + '-storeInfo').textContent =
+      `段存储：本代共 ${sum.total_segments || 0} 段 · 未确认 ${sum.unacked_count || 0} · ` +
+      `常驻已确认 ${sum.recent_acked_count || 0}（上限 ${PAGE_SIZE}）· 本地归档 ${archived} 段`;
+    document.getElementById(name + '-pageInfo').textContent =
+      `第 ${info.page} / ${info.page_count || 1} 页（本代 ${info.total} 段）`;
+    document.getElementById(name + '-prev').disabled = info.page <= 1;
+    document.getElementById(name + '-next').disabled = info.page >= info.page_count;
+    renderFlowRows(name, info);
+  }
+}
+
+function showStale(name, msg) {
+  const el = document.getElementById(name + '-stale');
+  el.style.display = 'block';
+  el.textContent = '⚠ ' + msg;
+}
+function clearStale(name) {
+  views[name].stale = false;
+  document.getElementById(name + '-stale').style.display = 'none';
+}
+
+async function gotoPage(name, page) {
+  views[name].page = page;
+  await loadFlowPage(name);
+}
+
+// 拉取某路当前页；带游标（epoch + incarnation），换代/重置后服务端 409
+// -> 回第 1 页并提示旧游标失效
+async function loadFlowPage(name) {
+  const v = views[name];
+  const params = new URLSearchParams({page: v.page, page_size: PAGE_SIZE});
+  if (v.incarnation !== null) params.set('incarnation', v.incarnation);
+  if (v.epoch !== null) params.set('epoch', v.epoch);
+  try {
+    const data = await callJson(`/api/subflow/${name}/segments?${params}`);
+    if (v.stale) clearStale(name);
+    v.epoch = data.epoch;
+    v.incarnation = data.incarnation;
+    v.page = data.page; v.pageCount = data.page_count; v.total = data.total;
+    const f = state.subflows[name];
+    renderFlowMeta(name, f, data);
+  } catch (e) {
+    if (e.status === 409) {
+      // 旧页游标失效：重连换代或重置已清空该路旧段表
+      v.page = 1;
+      v.incarnation = null;
+      v.epoch = null;
+      showStale(name, e.detail || '旧页游标已失效，已回到第 1 页');
+      await loadFlowPage(name);
+    } else {
+      showToast(e.detail || e.message);
+    }
+  }
+}
+
+async function refreshFlows() {
+  await Promise.all([loadFlowPage('A'), loadFlowPage('B')]);
+}
+
+// ---------------- 连接级统计（就地更新，不重建面板） ----------------
+function renderStats() {
   if (!state) return;
   const c = state.connection, b = state.buffer;
   document.getElementById('writeNxt').textContent = c.write_nxt;
@@ -285,15 +456,23 @@ function render() {
   document.getElementById('bufBar').style.width = (100 * b.used / b.limit) + '%';
   document.getElementById('pendingRanges').textContent = ranges(state.pending_ranges);
   document.getElementById('retransQueue').textContent = ranges(state.retrans_queue);
-  document.getElementById('flowPanels').innerHTML =
-    flowPanel('A', state.subflows.A) + flowPanel('B', state.subflows.B);
+  for (const name of ['A', 'B']) {
+    renderFlowMeta(name, state.subflows[name]);
+  }
   document.getElementById('events').innerHTML = state.events.map(ev =>
     `<div class="ev"><span class="t mono">#${ev.id}</span>` +
     `<span class="kind-${ev.kind}">[${ev.kind}]</span> ${ev.message}</div>`
   ).join('');
 }
 
-api('/api/state');
+// ---------------- 启动 ----------------
+document.getElementById('flowPanels').innerHTML =
+  buildFlowPanel('A') + buildFlowPanel('B');
+(async function init() {
+  state = await callJson('/api/state?compact=1&page=1&page_size=' + PAGE_SIZE);
+  renderStats();
+  await refreshFlows();
+})();
 </script>
 </body>
 </html>

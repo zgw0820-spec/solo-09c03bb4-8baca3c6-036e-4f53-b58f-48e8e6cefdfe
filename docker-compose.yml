@@ -1,13 +1,21 @@
 services:
   mptcp-drill:
     build: .
-    image: mptcp-sender-drill:1.0
+    image: mptcp-sender-drill:1.1
     container_name: mptcp-sender-drill
     ports:
       - "8000:8000"
+    environment:
+      # 段记录本地归档目录（容器内路径），挂载到命名卷持久化
+      MPTCP_ARCHIVE_DIR: /srv/data/archive
+    volumes:
+      - mptcp-archive:/srv/data
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/api/state', timeout=2).status==200 else 1)"]
       interval: 10s
       timeout: 3s
       retries: 5
+
+volumes:
+  mptcp-archive:
